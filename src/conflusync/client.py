@@ -48,6 +48,21 @@ class PageRef:
     title: str
 
 
+@dataclass
+class Attachment:
+    id: str
+    filename: str
+    version: int
+    download: str  # download path, relative to the base URL
+
+
+def _attachment_version(data: dict[str, Any]) -> int | None:
+    """Version from an upload response (a list for new attachments, an object for updates)."""
+    item = (data.get("results") or [data])[0]
+    number = (item.get("version") or {}).get("number")
+    return int(number) if number is not None else None
+
+
 class ConfluenceClient(ABC):
     def __init__(
         self,
@@ -81,6 +96,10 @@ class ConfluenceClient(ABC):
         self.close()
 
     def _request(self, method: str, url: str, **kwargs: Any) -> Any:
+        response = self._send(method, url, **kwargs)
+        return response.json() if response.content else {}
+
+    def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         url = url.lstrip("/") if "://" not in url else url
         try:
             response = self._http.request(method, url, **kwargs)
@@ -98,7 +117,7 @@ class ConfluenceClient(ABC):
             raise ConfluenceError(
                 f"{method} {url}: {response.status_code} - {_error_text(response)}"
             )
-        return response.json() if response.content else {}
+        return response
 
     @abstractmethod
     def get_page(self, page_id: str) -> RemotePage: ...
@@ -120,24 +139,55 @@ class ConfluenceClient(ABC):
     @abstractmethod
     def get_space_root_pages(self, space_key: str) -> list[PageRef]: ...
 
+    # Attachments use the v1 endpoints, which Server/DC and Cloud both provide
+    # (REST API v2 cannot upload).
+
+    def list_attachments(self, page_id: str) -> list[Attachment]:
+        url = f"rest/api/content/{page_id}/child/attachment"
+        attachments: list[Attachment] = []
+        start, limit = 0, 100
+        while True:
+            data = self._request(
+                "GET", url, params={"start": start, "limit": limit, "expand": "version"}
+            )
+            results = data.get("results", [])
+            for item in results:
+                attachments.append(
+                    Attachment(
+                        id=str(item["id"]),
+                        filename=item["title"],
+                        version=int((item.get("version") or {}).get("number", 1)),
+                        download=item.get("_links", {}).get("download", ""),
+                    )
+                )
+            if not results or not data.get("_links", {}).get("next"):
+                return attachments
+            start += len(results)
+
+    def download_attachment(self, attachment: Attachment) -> bytes:
+        if not attachment.download:
+            raise ConfluenceError(f"attachment {attachment.filename!r} has no download link")
+        # Cloud redirects to its media service; httpx drops our credentials on that hop.
+        return self._send("GET", attachment.download, headers={"Accept": "*/*"}).content
+
     def upload_attachment(
         self, page_id: str, filename: str, data: bytes, content_type: str | None = None
-    ) -> None:
+    ) -> int | None:
         """Create the attachment, or add a new version if one with that name exists.
 
-        Uses the v1 endpoints, which Server/DC and Cloud both provide
-        (REST API v2 has no upload).
+        Returns the attachment's new version number, if the server reports it.
         """
         base = f"rest/api/content/{page_id}/child/attachment"
         existing = self._request("GET", base, params={"filename": filename}).get("results", [])
         url = f"{base}/{existing[0]['id']}/data" if existing else base
-        self._request(
+        response = self._request(
             "POST",
             url,
             files={"file": (filename, data, content_type or "application/octet-stream")},
             data={"minorEdit": "true"},
             headers={"X-Atlassian-Token": "no-check"},
         )
+        return _attachment_version(response)
 
 
 def _error_text(response: httpx.Response) -> str:

@@ -182,3 +182,114 @@ def test_upload_attachment(cls, base, exists):
     body = post.read()
     assert b'filename="a b.png"' in body and PNG in body and b"minorEdit" in body
     assert json.loads(json.dumps(post.headers["content-type"])).startswith("multipart/form-data")
+
+
+# --------------------------------------------------------------------------- download
+def test_clone_downloads_attachment_images(engine, fake, tmp_path):
+    page_id = fake.add("Pics", "Look:\n\n![A](my%20pic.png)\n")
+    fake.put_attachment(page_id, "my pic.png", PNG)
+    (result,) = engine.clone(tmp_path, page_id=page_id)
+    assert result.detail == "v1, 1 image(s) downloaded"
+    path = tmp_path / "pics.md"
+    assert document.read(path).body == "Look:\n\n![A](pics.assets/my%20pic.png)\n"
+    assert (tmp_path / "pics.assets" / "my pic.png").read_bytes() == PNG
+    # downloaded images are neither changes nor uploads, and are not fetched again
+    assert next(engine.status([path]))[1] is Status.UP_TO_DATE
+    assert run(engine, Mode.SYNC, path).action is Action.UNCHANGED
+    assert fake.uploads == [] and len(fake.downloads) == 1
+
+
+def test_attachment_replaced_on_confluence_is_downloaded(engine, fake, tmp_path):
+    page_id = fake.add("Pics", "![A](a.png)\n")
+    fake.put_attachment(page_id, "a.png", PNG)
+    list(engine.clone(tmp_path, page_id=page_id))
+    path = tmp_path / "pics.md"
+    fake.put_attachment(page_id, "a.png", b"new")  # page version unchanged
+    assert run(engine, Mode.PUSH, path).action is Action.UNCHANGED  # push never downloads
+    result = run(engine, Mode.PULL, path)
+    assert (result.action, result.detail) == (Action.PULLED, "1 image(s) downloaded")
+    assert (tmp_path / "pics.assets" / "a.png").read_bytes() == b"new"
+    assert run(engine, Mode.SYNC, path).action is Action.UNCHANGED
+
+
+def test_pull_downloads_into_existing_local_path(engine, fake, tmp_path):
+    write_image(tmp_path)
+    path = make_page(tmp_path, "Intro.\n\n![A](img/a.png)\n")
+    run(engine, Mode.SYNC, path)
+    page_id = document.read(path).page_id
+    fake.edit(page_id, "New intro.\n\n![A](a.png)\n")
+    fake.put_attachment(page_id, "a.png", b"remote")
+    result = run(engine, Mode.PULL, path)
+    assert (result.action, result.detail) == (Action.PULLED, "v2, 1 image(s) downloaded")
+    assert (tmp_path / "img" / "a.png").read_bytes() == b"remote"
+    assert document.read(path).body == "New intro.\n\n![A](img/a.png)\n"
+    assert not (tmp_path / "pics.assets").exists()
+    assert run(engine, Mode.SYNC, path).action is Action.UNCHANGED
+
+
+def test_new_image_added_on_confluence(engine, fake, tmp_path):
+    path = make_page(tmp_path, "Text.\n")
+    run(engine, Mode.SYNC, path)
+    page_id = document.read(path).page_id
+    fake.edit(page_id, "Text.\n\n![B](b.png)\n")
+    fake.put_attachment(page_id, "b.png", b"b")
+    run(engine, Mode.SYNC, path)
+    assert document.read(path).body == "Text.\n\n![B](pics.assets/b.png)\n"
+    assert (tmp_path / "pics.assets" / "b.png").read_bytes() == b"b"
+
+
+def test_image_changed_on_both_sides_keeps_local(engine, fake, tmp_path):
+    image = write_image(tmp_path)
+    path = make_page(tmp_path, "Intro.\n\n![A](img/a.png)\n\nEnd.\n")
+    run(engine, Mode.SYNC, path)
+    page_id = document.read(path).page_id
+    image.write_bytes(b"local")
+    fake.edit(page_id, "Remote intro.\n\n![A](a.png)\n\nEnd.\n")
+    fake.put_attachment(page_id, "a.png", b"remote")
+    result = run(engine, Mode.SYNC, path)
+    assert result.action is Action.MERGED
+    assert image.read_bytes() == b"local"
+    assert fake.attachments[page_id]["a.png"] == b"local"  # pushed with the merge
+
+
+def test_upload_returns_version_and_skips_redownload(engine, fake, tmp_path):
+    write_image(tmp_path)
+    path = make_page(tmp_path, "![A](img/a.png)\n")
+    run(engine, Mode.SYNC, path)
+    assert run(engine, Mode.PULL, path).action is Action.UNCHANGED
+    assert fake.downloads == []
+
+
+def test_client_list_and_download_attachments():
+    def handler(request):
+        if request.url.path == "/wiki/rest/api/content/42/child/attachment":
+            assert request.url.params["expand"] == "version"
+            return httpx.Response(200, json={"results": [{
+                "id": "att1", "title": "a b.png", "version": {"number": 3},
+                "_links": {"download": "/download/attachments/42/a%20b.png?version=3"},
+            }], "_links": {}})  # fmt: skip
+        if request.url.path == "/wiki/download/attachments/42/a b.png":
+            return httpx.Response(302, headers={"Location": "https://media.example/blob"})
+        if request.url.host == "media.example":
+            assert "authorization" not in request.headers  # credentials not forwarded
+            return httpx.Response(200, content=PNG)
+        return httpx.Response(404)
+
+    client = V2Client(
+        "https://x.atlassian.net/wiki",
+        auth=httpx.BasicAuth("u", "t"),
+        transport=httpx.MockTransport(handler),
+    )
+    (attachment,) = client.list_attachments("42")
+    assert (attachment.filename, attachment.version) == ("a b.png", 3)
+    assert client.download_attachment(attachment) == PNG
+
+
+def test_client_upload_returns_version():
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"results": [{"id": "att9"}]})
+        return httpx.Response(200, json={"id": "att9", "version": {"number": 5}})
+
+    client = V1Client("https://wiki.corp", transport=httpx.MockTransport(handler))
+    assert client.upload_attachment("42", "a.png", PNG) == 5

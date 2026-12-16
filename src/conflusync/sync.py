@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from conflusync import document
 from conflusync.client import (
@@ -104,6 +104,12 @@ class Analysis:
     @property
     def local_title(self) -> str:
         return self.doc.title or (self.entry.title if self.entry else None) or self.path.stem
+
+
+def _image_detail(downloaded: int, notes: list[str], prefix: str = "") -> str:
+    parts = [f"{downloaded} image(s) downloaded"] if downloaded else []
+    parts += notes
+    return prefix + "; ".join(parts) if parts else ""
 
 
 def slugify(title: str) -> str:
@@ -247,6 +253,17 @@ class SyncEngine:
             return Result(rel, a.page_id, Action.ERROR, "page no longer exists on Confluence")
         if status is Status.UP_TO_DATE:
             self._refresh_unchanged(a)
+            if mode is not Mode.PUSH:
+                # attachments can change without a new page version
+                assert a.page_id is not None
+                body, downloaded, notes = self._download_images(
+                    a.path, a.page_id, a.doc.body, a.doc.body
+                )
+                if body != a.doc.body:
+                    a.doc.body = body
+                    document.write(a.path, a.doc)
+                if downloaded or notes:
+                    return Result(rel, a.page_id, Action.PULLED, _image_detail(downloaded, notes))
             return Result(rel, a.page_id, Action.UNCHANGED)
         if status is Status.NO_BASE:
             if force and mode is Mode.PULL:
@@ -296,10 +313,11 @@ class SyncEngine:
 
     def _pull(self, a: Analysis) -> Result:
         assert a.remote is not None and a.page_id is not None
-        body = localize_images(a.remote_md, local_image_refs(a.doc.body))
-        self._write(a, body, a.remote.title, a.remote.version)
         self.ws.record(a.page_id, a.path, a.remote.version, a.remote.title, a.remote_md)
-        return Result(self.ws.rel(a.path), a.page_id, Action.PULLED, f"v{a.remote.version}")
+        body, downloaded, notes = self._download_images(a.path, a.page_id, a.remote_md, a.doc.body)
+        self._write(a, body, a.remote.title, a.remote.version)
+        detail = f"v{a.remote.version}" + _image_detail(downloaded, notes, prefix=", ")
+        return Result(self.ws.rel(a.path), a.page_id, Action.PULLED, detail)
 
     def _push(
         self, a: Analysis, message: str | None, body: str | None = None, title: str | None = None
@@ -389,10 +407,58 @@ class SyncEngine:
         pending = self._pending_images(path, body, entry)
         for name, (file, digest) in pending.items():
             content_type = mimetypes.guess_type(name)[0]
-            self.client.upload_attachment(page_id, name, file.read_bytes(), content_type)
+            version = self.client.upload_attachment(page_id, name, file.read_bytes(), content_type)
             entry.attachments[name] = digest
+            if version is not None:
+                entry.attachment_versions[name] = version
             self.ws.save_state()
         return len(pending)
+
+    def _download_images(
+        self, path: Path, page_id: str, markdown: str, local_body: str
+    ) -> tuple[str, int, list[str]]:
+        """Download the attachment images ``markdown`` shows that are missing or outdated.
+
+        Images go where the local file already had them (``local_body``), new ones to
+        ``<page>.assets/``. Returns ``markdown`` with image links pointing to the local
+        files, the number of downloads, and notes about images that were not downloaded.
+        """
+        refs = local_image_refs(markdown)
+        if not refs:
+            return markdown, 0, []
+        local_paths: dict[str, str] = {}  # attachment name -> local image path
+        for ref in [*refs, *local_image_refs(local_body)]:  # the local file's paths win
+            if "/" in ref.replace("\\", "/"):
+                local_paths[attachment_name(ref)] = ref
+        entry = self.ws.state.pages[page_id]
+        remote = {att.filename: att for att in self.client.list_attachments(page_id)}
+        downloaded, notes = 0, []
+        for ref in refs:
+            name = attachment_name(ref)
+            attachment = remote.get(name)
+            if attachment is None:
+                continue  # a local image that is not uploaded yet, or a broken link
+            local_ref = local_paths.setdefault(name, quote(f"{path.stem}.assets/{name}"))
+            file = (path.parent / unquote(local_ref)).resolve()
+            if not file.is_relative_to(self.ws.root):
+                notes.append(f"{name}: {local_ref} is outside the workspace, not downloaded")
+                continue
+            if file.is_file() and entry.attachment_versions.get(name) == attachment.version:
+                continue
+            data = self.client.download_attachment(attachment)
+            digest = hashlib.sha256(data).hexdigest()
+            local_digest = hashlib.sha256(file.read_bytes()).hexdigest() if file.is_file() else None
+            if local_digest not in (None, digest, entry.attachments.get(name)):
+                notes.append(f"{name} changed locally and on Confluence: kept the local file")
+                continue
+            if local_digest != digest:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+                downloaded += 1
+            entry.attachments[name] = digest
+            entry.attachment_versions[name] = attachment.version
+        self.ws.save_state()
+        return localize_images(markdown, list(local_paths.values())), downloaded, notes
 
     def _upload_only(self, a: Analysis) -> Result:
         assert a.page_id is not None
@@ -405,7 +471,7 @@ class SyncEngine:
         assert a.base_md is not None
         rel = self.ws.rel(a.path)
         merged = merge_text(a.base_md, a.local_md, a.remote_md)
-        merged.text = localize_images(merged.text, local_image_refs(a.doc.body))
+        merged.text, _, _ = self._download_images(a.path, a.page_id, merged.text, a.doc.body)
         title, title_conflict = merge_title(a.entry.title, a.local_title, a.remote.title)
 
         if merged.clean and not title_conflict:
@@ -525,7 +591,12 @@ class SyncEngine:
             doc = Document({"title": page.title, "confluence": section}, markdown)
             document.write(path, doc)
             self.ws.record(page.id, path, page.version, page.title, markdown)
-            yield Result(self.ws.rel(path), page.id, Action.PULLED, f"v{page.version}")
+            body, downloaded, notes = self._download_images(path, page.id, markdown, "")
+            if body != markdown:
+                doc.body = body
+                document.write(path, doc)
+            detail = f"v{page.version}" + _image_detail(downloaded, notes, prefix=", ")
+            yield Result(self.ws.rel(path), page.id, Action.PULLED, detail)
         if recursive:
             for child in self.client.get_children(page.id):
                 yield from self._clone_page(child.id, path.parent / path.stem, recursive)

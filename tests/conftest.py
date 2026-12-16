@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from conflusync.client import (
+    Attachment,
     ConfluenceClient,
     NotFoundError,
     PageRef,
@@ -25,6 +26,8 @@ class FakeConfluence(ConfluenceClient):
         self._ids = itertools.count(1000)
         self.attachments: dict[str, dict[str, bytes]] = {}
         self.uploads: list[tuple[str, str, str | None]] = []
+        self.attachment_versions: dict[tuple[str, str], int] = {}
+        self.downloads: list[tuple[str, str]] = []
 
     def close(self) -> None:
         pass
@@ -62,11 +65,35 @@ class FakeConfluence(ConfluenceClient):
         page.title, page.body, page.version = title, body, version
         return self.get_page(page_id)
 
-    def upload_attachment(self, page_id, filename, data, content_type=None) -> None:
+    def put_attachment(self, page_id: str, filename: str, data: bytes) -> int:
+        """Attach a file as a Confluence user would (no upload recorded)."""
         if page_id not in self.pages:
             raise NotFoundError(page_id)
         self.attachments.setdefault(page_id, {})[filename] = data
+        key = (page_id, filename)
+        self.attachment_versions[key] = self.attachment_versions.get(key, 0) + 1
+        return self.attachment_versions[key]
+
+    def upload_attachment(self, page_id, filename, data, content_type=None) -> int:
+        version = self.put_attachment(page_id, filename, data)
         self.uploads.append((page_id, filename, content_type))
+        return version
+
+    def list_attachments(self, page_id: str) -> list[Attachment]:
+        return [
+            Attachment(
+                f"att-{name}",
+                name,
+                self.attachment_versions[(page_id, name)],
+                f"/download/attachments/{page_id}/{name}",
+            )
+            for name in self.attachments.get(page_id, {})
+        ]
+
+    def download_attachment(self, attachment: Attachment) -> bytes:
+        _, _, _, page_id, name = attachment.download.split("/", 4)
+        self.downloads.append((page_id, name))
+        return self.attachments[page_id][name]
 
     def get_children(self, page_id: str) -> list[PageRef]:
         return [PageRef(p.id, p.title) for p in self.pages.values() if p.parent_id == page_id]

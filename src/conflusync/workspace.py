@@ -75,7 +75,10 @@ class PageState:
     version: int
     title: str
     conflict: dict[str, Any] | None = None  # {"version": int, "title": str}
-    attachments: dict[str, str] = field(default_factory=dict)  # file name -> sha256 uploaded
+    # attachment file name -> sha256 of the content last uploaded or downloaded
+    attachments: dict[str, str] = field(default_factory=dict)
+    # attachment file name -> Confluence attachment version of that content
+    attachment_versions: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -169,9 +172,12 @@ class Workspace:
 
     def record(self, page_id: str, path: Path, version: int, title: str, base_md: str) -> None:
         previous = self.state.pages.get(page_id)
-        attachments = previous.attachments if previous else {}
         self.state.pages[page_id] = PageState(
-            self.rel(path), version, title, attachments=attachments
+            self.rel(path),
+            version,
+            title,
+            attachments=previous.attachments if previous else {},
+            attachment_versions=previous.attachment_versions if previous else {},
         )
         self.write_base(page_id, base_md)
 

@@ -7,7 +7,7 @@ header. Write docs in your editor and keep them in Git, while colleagues keep ed
 - **Three-way merge**: changes made on both sides are merged automatically when they don't overlap
 - **Conflicts** that cannot be merged are written into the file with Git-style markers
 - **Diffs** of local vs. remote, or of both sides vs. the last sync (unified or side-by-side)
-- **Images**: local images are uploaded as page attachments
+- **Images**: local images are uploaded as page attachments, attachment images are downloaded
 - Confluence macros, page links and complex tables are **kept verbatim**, never silently dropped
 
 ## Installation
@@ -145,17 +145,23 @@ Raw blocks look like this. Leave them as they are, or edit the XML if you know w
 
 ### Images
 
-Images with a relative path (`![Diagram](img/diagram.png)`, relative to the Markdown file) are
-uploaded as attachments of the page when it is pushed, and shown from there. conflusync remembers
-a hash of every upload, so only new or changed images are sent again. Changing only an image uploads
-it without creating a new page version.
+Images are synced in both directions, as page attachments:
 
+- **Upload:** images with a relative path (`![Diagram](img/diagram.png)`, relative to the Markdown
+  file) are uploaded when the page is pushed. Only new or changed images are sent; changing only an
+  image uploads it without creating a new page version.
+- **Download:** on `clone`, `pull` and `sync`, attachment images shown on the page are downloaded.
+  An image keeps the local path your file already used; new ones go to `<page>.assets/`
+  (`guide.md` -> `guide.assets/diagram.png`). An attachment replaced on Confluence is downloaded
+  again, even if the page text did not change. `push` never downloads.
+- An image changed both locally and on Confluence keeps the local file (reported), which is then
+  uploaded.
 - Attachments are matched by file name, so two different images of one page can't share a name.
 - Images must be inside the workspace.
-- A referenced file that doesn't exist locally is assumed to be an existing attachment.
-- On pull, attachment images keep the local paths your file used (`img/diagram.png`).
-- Attachments are not downloaded: after `clone`, images show as `![](diagram.png)` and stay on
-  Confluence until you put a local copy next to the file.
+- A referenced file that doesn't exist locally and isn't attached on Confluence is left alone.
+
+Attachment images need authentication to load, so linking to their Confluence URLs would not
+render in a local Markdown preview. That is why they are downloaded.
 
 ### Limitations
 
