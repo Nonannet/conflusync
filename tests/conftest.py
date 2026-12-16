@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import itertools
+from pathlib import Path
+
+import pytest
+
+from conflusync.client import (
+    ConfluenceClient,
+    NotFoundError,
+    PageRef,
+    RemotePage,
+    VersionConflictError,
+)
+from conflusync.convert import markdown_to_storage
+from conflusync.sync import SyncEngine
+from conflusync.workspace import Config, Workspace
+
+
+class FakeConfluence(ConfluenceClient):
+    """In-memory Confluence with optimistic locking like the real thing."""
+
+    def __init__(self) -> None:
+        self.pages: dict[str, RemotePage] = {}
+        self._ids = itertools.count(1000)
+        self.attachments: dict[str, dict[str, bytes]] = {}
+        self.uploads: list[tuple[str, str, str | None]] = []
+
+    def close(self) -> None:
+        pass
+
+    def add(self, title: str, markdown: str, space: str = "DEV", parent: str | None = None) -> str:
+        page_id = str(next(self._ids))
+        self.pages[page_id] = RemotePage(
+            page_id, title, 1, markdown_to_storage(markdown), space, parent
+        )
+        return page_id
+
+    def edit(self, page_id: str, markdown: str | None = None, title: str | None = None) -> None:
+        page = self.pages[page_id]
+        if markdown is not None:
+            page.body = markdown_to_storage(markdown)
+        if title is not None:
+            page.title = title
+        page.version += 1
+
+    def get_page(self, page_id: str) -> RemotePage:
+        if page_id not in self.pages:
+            raise NotFoundError(page_id)
+        p = self.pages[page_id]
+        return RemotePage(p.id, p.title, p.version, p.body, p.space_key, p.parent_id)
+
+    def create_page(self, space_key, title, body, parent_id=None) -> RemotePage:
+        page_id = str(next(self._ids))
+        self.pages[page_id] = RemotePage(page_id, title, 1, body, space_key, parent_id)
+        return self.get_page(page_id)
+
+    def update_page(self, page_id, title, body, version, message=None) -> RemotePage:
+        page = self.pages[page_id]
+        if version != page.version + 1:
+            raise VersionConflictError("stale version")
+        page.title, page.body, page.version = title, body, version
+        return self.get_page(page_id)
+
+    def upload_attachment(self, page_id, filename, data, content_type=None) -> None:
+        if page_id not in self.pages:
+            raise NotFoundError(page_id)
+        self.attachments.setdefault(page_id, {})[filename] = data
+        self.uploads.append((page_id, filename, content_type))
+
+    def get_children(self, page_id: str) -> list[PageRef]:
+        return [PageRef(p.id, p.title) for p in self.pages.values() if p.parent_id == page_id]
+
+    def get_space_root_pages(self, space_key: str) -> list[PageRef]:
+        return [
+            PageRef(p.id, p.title)
+            for p in self.pages.values()
+            if p.space_key == space_key and p.parent_id is None
+        ]
+
+
+@pytest.fixture
+def fake() -> FakeConfluence:
+    return FakeConfluence()
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Workspace:
+    return Workspace.init(tmp_path, Config(url="https://example.atlassian.net/wiki", space="DEV"))
+
+
+@pytest.fixture
+def engine(workspace: Workspace, fake: FakeConfluence) -> SyncEngine:
+    return SyncEngine(workspace, fake)
