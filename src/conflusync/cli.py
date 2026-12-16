@@ -175,7 +175,7 @@ def new(
         section["space"] = space
     if parent:
         section["parent_id"] = parent
-    document.write(path, Document({"title": title, "confluence": section}, f"# {title}\n"))
+    document.write(path, Document({"title": title, "confluence": section}, ""))
     console.print(f"[green]created[/green] {path}")
 
 

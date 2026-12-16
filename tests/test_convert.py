@@ -96,3 +96,34 @@ def test_complex_table_is_preserved_raw():
 def test_empty():
     assert storage_to_markdown("") == ""
     assert markdown_to_storage("") == ""
+
+
+def test_cloud_editor_image_markup():
+    # what the Confluence Cloud editor stores for an inserted image
+    storage = (
+        '<p><ac:image ac:align="center" ac:layout="center" ac:local-id="img1" ac:alt="red.png" '
+        'ac:width="80"><ri:attachment ri:filename="red pic.png" ri:version-at-save="3" />'
+        "</ac:image></p>"
+    )
+    md = storage_to_markdown(storage)
+    assert md == "![red.png](red%20pic.png){align=center layout=center width=80}\n"
+    assert normalize(md) == md
+    assert markdown_to_storage(md) == (
+        '<p><ac:image ac:alt="red.png" ac:align="center" ac:layout="center" ac:width="80">'
+        '<ri:attachment ri:filename="red pic.png" /></ac:image></p>\n'
+    )
+
+
+def test_image_attribute_with_spaces_is_quoted():
+    storage = '<ac:image ac:title="A title"><ri:url ri:value="https://x.y/a.png" /></ac:image>'
+    md = storage_to_markdown(storage)
+    assert md == '![](https://x.y/a.png){title="A title"}\n'
+    assert normalize(md) == md
+
+
+def test_image_of_another_page_stays_raw():
+    storage = (
+        '<ac:image><ri:attachment ri:filename="a.png">'
+        '<ri:page ri:content-title="Other" /></ri:attachment></ac:image>'
+    )
+    assert storage_to_markdown(storage) == storage + "\n"

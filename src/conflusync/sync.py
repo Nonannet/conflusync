@@ -539,19 +539,25 @@ class SyncEngine:
         page_id = doc.page_id
         if not page_id:
             raise SyncError(f"{self.ws.rel(path)}: not on Confluence yet")
-        local_md = doc.body if doc.has_conflict_markers() else normalize(doc.body)
+        refs = local_image_refs(doc.body)
+
+        def show(markdown: str) -> str:  # image links as the local file has them
+            return localize_images(markdown, refs)
+
+        local_md = doc.body if doc.has_conflict_markers() else show(normalize(doc.body))
         if against == "base":
             base = self.ws.read_base(page_id)
             if base is None:
                 raise SyncError(f"{self.ws.rel(path)}: no sync base")
             remote = self.client.get_page(page_id)
-            remote_md = normalize(storage_to_markdown(remote.body))
+            remote_md = show(normalize(storage_to_markdown(remote.body)))
+            base = show(base)
             return [
                 (base, local_md, "base", "local"),
                 (base, remote_md, "base", f"remote v{remote.version}"),
             ]
         remote = self.client.get_page(page_id)
-        remote_md = normalize(storage_to_markdown(remote.body))
+        remote_md = show(normalize(storage_to_markdown(remote.body)))
         return [(remote_md, local_md, f"remote v{remote.version}", "local")]
 
     # ------------------------------------------------------------------ clone

@@ -22,6 +22,7 @@ from html.entities import name2codepoint
 from urllib.parse import unquote, urlparse
 
 from markdown_it import MarkdownIt
+from mdit_py_plugins.attrs import attrs_plugin
 
 AC_NS = "http://atlassian.com/content"
 RI_NS = "http://atlassian.com/resource/identifier"
@@ -90,7 +91,16 @@ def _render_image(self, tokens, idx, options, env) -> str:
         # Relative paths refer to page attachments (matched by file name).
         filename = attachment_name(src)
         target = f'<ri:attachment ri:filename="{escape(filename)}" />'
-    return f"<ac:image{alt_attr}>{target}</ac:image>"
+    # {align=center width=300} after the image -> ac:align="center" ac:width="300"
+    extra = "".join(
+        f' ac:{key}="{escape(str(value))}"'
+        for key, value in token.attrs.items()
+        if key not in ("src", "alt", "id", "class") and _ATTR_NAME_RE.fullmatch(key)
+    )
+    return f"<ac:image{alt_attr}{extra}>{target}</ac:image>"
+
+
+_ATTR_NAME_RE = re.compile(r"[A-Za-z][\w-]*")
 
 
 _CONFLUENCE_TAG_RE = re.compile(
@@ -116,6 +126,7 @@ def _confluence_tag_rule(state, silent: bool) -> bool:
 def _make_markdown_parser() -> MarkdownIt:
     md = MarkdownIt("commonmark", {"html": True, "xhtmlOut": True, "breaks": False})
     md.enable(["table", "strikethrough"])
+    md.use(attrs_plugin, after=("image",))
     md.inline.ruler.before("autolink", "confluence_tag", _confluence_tag_rule)
     md.add_render_rule("fence", _render_fence)
     md.add_render_rule("code_block", _render_code_block)
@@ -311,18 +322,36 @@ class _StorageToMarkdown:
         url = url.replace(" ", "%20")
         return f"<{url}>" if "(" in url or ")" in url else url
 
+    # managed by Confluence, dropped (re-added by the server on save)
+    _IMAGE_DROP = frozenset({_AC + "local-id", _RI + "version-at-save"})
+
     def _ac_image(self, el: ET.Element) -> str | None:
-        extra = set(el.attrib) - {_AC + "alt"}
+        """``ac:image`` -> ``![alt](src){align=center width=80}``, or None to keep it raw."""
         children = list(el)
-        if extra or len(children) != 1:
-            return None
+        if len(children) != 1 or len(children[0]):
+            return None  # e.g. an attachment of another page (has an ri:page child)
         target = children[0]
+        target_attrs = set(target.attrib) - self._IMAGE_DROP
+        if target.tag == _RI + "url" and target_attrs == {_RI + "value"}:
+            src = target.get(_RI + "value", "")
+        elif target.tag == _RI + "attachment" and target_attrs == {_RI + "filename"}:
+            src = target.get(_RI + "filename", "")
+        else:
+            return None
+        attrs = []
+        for key, value in el.attrib.items():
+            if key in self._IMAGE_DROP or key == _AC + "alt":
+                continue
+            name = _local(key)
+            if not key.startswith(_AC) or not _ATTR_NAME_RE.fullmatch(name) or '"' in value:
+                return None
+            if name in ("id", "class"):
+                return None
+            plain = re.fullmatch(r"[\w.%:/-]+", value)
+            attrs.append(f"{name}={value}" if plain else f'{name}="{value}"')
         alt = self.text(el.get(_AC + "alt", ""))
-        if target.tag == _RI + "url" and set(target.attrib) == {_RI + "value"}:
-            return f"![{alt}]({self._url(target.get(_RI + 'value', ''))})"
-        if target.tag == _RI + "attachment" and set(target.attrib) == {_RI + "filename"}:
-            return f"![{alt}]({self._url(target.get(_RI + 'filename', ''))})"
-        return None
+        image = f"![{alt}]({self._url(src)})"
+        return image + "{" + " ".join(attrs) + "}" if attrs else image
 
     # -- blocks -------------------------------------------------------------
     def block(self, el: ET.Element) -> str:

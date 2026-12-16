@@ -31,6 +31,7 @@ classifiers = [
 dependencies = [
   "httpx>=0.27",
   "markdown-it-py>=3.0",
+  "mdit-py-plugins>=0.4",
   "merge3>=0.0.15",
   "PyYAML>=6.0",
   "rich>=13.0",

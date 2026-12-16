@@ -133,6 +133,7 @@ and finish with `conflusync sync`.
 | fenced code blocks | *Code* macro (language preserved) |
 | GFM tables | tables (tables with merged or block-level cells stay raw) |
 | `![alt](https://…)` / `![alt](img/file.png)` | image from URL / page attachment `file.png` (uploaded, see below) |
+| `![alt](img/file.png){align=center width=300}` | image with Confluence display attributes (`ac:align`, `ac:width`, ...) |
 | anything else (macros, page links, mentions, layouts, ...) | preserved as raw storage XML |
 
 Raw blocks look like this. Leave them as they are, or edit the XML if you know what you're doing:
